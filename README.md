@@ -83,7 +83,6 @@ With those set, models come from the AI Console Models page (`ai.routes`, cached
 | App | Shim | Pin location |
 |---|---|---|
 | `02-brick.intel` | `app/lib/llm.ts` | own `package.json` + `package-lock.json` |
-| `02-brick.keystone` | `lib/llm.ts` | own `package.json` + `package-lock.json` |
 | `02-brick.command` `apps/collect` | `lib/llm.ts` | workspace `package.json`; lock entries live in **command's root `package-lock.json`** |
 | `02-brick.command` `apps/leasing` | `lib/llm.ts` | same — command root lockfile |
 | `02-brick.command` `apps/web` | `lib/llm.ts` | same — command root lockfile |
