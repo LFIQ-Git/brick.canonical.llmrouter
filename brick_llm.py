@@ -36,7 +36,7 @@ lazily constructs its clients.
 
 Install deps: ``pip install openai anthropic`` (see requirements.txt).
 
-Env contract (same names as llm.ts; no ocp-fallback leg yet):
+Env contract (same names as llm.ts):
   OCP_BASE_URL, OCP_API_KEY, OCP_CF_ACCESS_CLIENT_ID,
   OCP_CF_ACCESS_CLIENT_SECRET, ANTHROPIC_API_KEY, LLM_PROVIDER,
   LLM_MODEL_FAST, LLM_MODEL_BALANCED, LLM_MODEL_DEEP, EXTRACTION_MODEL,
@@ -495,7 +495,6 @@ _SECRET_ENV_NAMES = (
     "OCP_API_KEY",
     "OCP_CF_ACCESS_CLIENT_ID",
     "OCP_CF_ACCESS_CLIENT_SECRET",
-    "OCP_FALLBACK_API_KEY",
     "ANTHROPIC_API_KEY",
     "AI_GATEWAY_TOKEN",
 )

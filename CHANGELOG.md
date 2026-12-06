@@ -2,6 +2,16 @@
 
 All notable changes to `@lfiq/canonical-llm`. Consumers pin by commit SHA; bump the pin to pick up a release.
 
+## 0.11.0 (2026-12-06)
+
+The ocp-fallback leg is removed. The hosted ocp-fallback Worker was deleted on 2026-12-06 and no consumer set its env vars, so routing does not change for any app.
+
+### Removed
+- The ocp-fallback leg between OCP and Anthropic, in `chatDetailed` and in `chatStream` / `chatTools`, with its client and circuit breaker.
+- `"ocp-fallback"` from the `Provider` type. This narrows the type: a consumer that compares `provider` against `"ocp-fallback"` gets a type error and should drop that branch.
+- `OCP_FALLBACK_BASE_URL`, `OCP_FALLBACK_API_KEY`, `LLM_OCP_FALLBACK_TIMEOUT_MS` and `LLM_OCP_FALLBACK_MAX_RETRIES` are no longer read. Tests prove the router ignores them.
+- `OCP_FALLBACK_API_KEY` from the redaction list in `llm.ts` and `brick_llm.py`. The Python twin never had the leg.
+
 ## 0.10.0 (2026-10-20)
 
 The paid Anthropic leg goes through the Cloudflare AI Gateway. Additive.

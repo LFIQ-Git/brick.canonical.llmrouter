@@ -9,10 +9,6 @@
  * Providers (resolved + failed over automatically):
  *   - "ocp"          — Win-PC OCP proxy, subscription-backed, $0/call. Primary
  *                      when OCP_BASE_URL is set and LLM_PROVIDER !== "anthropic".
- *   - "ocp-fallback" — hosted OpenAI-shape proxy on Vercel that translates to
- *                      paid Anthropic API. Intermediate failover for the OCP
- *                      path when OCP_FALLBACK_BASE_URL + OCP_FALLBACK_API_KEY
- *                      are set. Kills the Win-PC single-point-of-failure.
  *   - "anthropic"    — Anthropic SDK, through the Cloudflare AI Gateway when
  *                      AI_GATEWAY_TOKEN is set, else directly with ANTHROPIC_API_KEY. Last
  *                      paid leg on the OCP chain, and the primary when
@@ -47,7 +43,7 @@
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 
-export type Provider = "ocp" | "ocp-fallback" | "anthropic" | "workers-ai";
+export type Provider = "ocp" | "anthropic" | "workers-ai";
 /** "standard" is the AI Model Usage Plan's name for "balanced"; both resolve the same way. */
 export type ModelTier = "fast" | "balanced" | "standard" | "deep";
 
@@ -84,25 +80,12 @@ function envInt(name: string): number | undefined {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
 }
 
-/** Timeout + retry settings for the OCP and ocp-fallback clients.
+/** Timeout + retry settings for the OCP client.
  *  Env: LLM_OCP_TIMEOUT_MS (default 180000), LLM_OCP_MAX_RETRIES (default 1). */
 function ocpClientOptions(): { timeout: number; maxRetries: number } {
   return {
     timeout: envInt("LLM_OCP_TIMEOUT_MS") ?? OCP_TIMEOUT_MS_DEFAULT,
     maxRetries: envInt("LLM_OCP_MAX_RETRIES") ?? OCP_MAX_RETRIES_DEFAULT,
-  };
-}
-
-/** ocp-fallback client settings: LLM_OCP_FALLBACK_TIMEOUT_MS /
- *  LLM_OCP_FALLBACK_MAX_RETRIES when set, otherwise the OCP values. An
- *  unreachable fallback host (DNS failure, refused connection) fails in
- *  under a second either way; the timeout only matters for a host that
- *  accepts the connection and then hangs. */
-function ocpFallbackClientOptions(): { timeout: number; maxRetries: number } {
-  const base = ocpClientOptions();
-  return {
-    timeout: envInt("LLM_OCP_FALLBACK_TIMEOUT_MS") ?? base.timeout,
-    maxRetries: envInt("LLM_OCP_FALLBACK_MAX_RETRIES") ?? base.maxRetries,
   };
 }
 
@@ -118,7 +101,6 @@ function anthropicClientOptions(): { timeout?: number; maxRetries?: number } {
 }
 
 let _oai: OpenAI | null = null;
-let _oaiFallback: OpenAI | null = null;
 let _anthropic: Anthropic | null = null;
 
 function getOpenAI(): OpenAI {
@@ -148,30 +130,6 @@ function getOpenAI(): OpenAI {
   }
   _oai = new OpenAI({ apiKey, baseURL, defaultHeaders, ...ocpClientOptions() });
   return _oai;
-}
-
-function ocpFallbackConfigured(): boolean {
-  return Boolean(process.env.OCP_FALLBACK_BASE_URL && process.env.OCP_FALLBACK_API_KEY);
-}
-
-function getOpenAIFallback(): OpenAI {
-  if (_oaiFallback) return _oaiFallback;
-  const apiKey = process.env.OCP_FALLBACK_API_KEY;
-  const baseURL = process.env.OCP_FALLBACK_BASE_URL;
-  if (!apiKey || !baseURL) {
-    throw new Error(
-      "OCP_FALLBACK_BASE_URL / OCP_FALLBACK_API_KEY not set — ocp-fallback unavailable.",
-    );
-  }
-  const appName = process.env.LLM_APP_NAME ?? "unknown";
-  _oaiFallback = new OpenAI({
-    apiKey,
-    baseURL,
-    // X-App-Name lets the fallback proxy log which app a call came from.
-    defaultHeaders: { "X-App-Name": appName },
-    ...ocpFallbackClientOptions(),
-  });
-  return _oaiFallback;
 }
 
 /** The Left Field Cloudflare AI Gateway's Anthropic endpoint (gateway "default"). */
@@ -563,7 +521,6 @@ const SECRET_ENV_NAMES = [
   "OCP_API_KEY",
   "OCP_CF_ACCESS_CLIENT_ID",
   "OCP_CF_ACCESS_CLIENT_SECRET",
-  "OCP_FALLBACK_API_KEY",
   "ANTHROPIC_API_KEY",
   "AI_GATEWAY_TOKEN",
 ];
@@ -613,8 +570,8 @@ function redactErr(e: unknown): string {
 }
 
 // ── circuit breakers — skip a flapping proxy for a cooldown ──────────────
-// Independent breakers per leg of the OCP chain so a wedged Win-PC doesn't
-// trip the hosted fallback and vice versa.
+// The OCP leg has its own breaker so a wedged Win-PC is skipped for the
+// cooldown instead of being probed on every call.
 const BREAKER_THRESHOLD = 3;
 const BREAKER_COOLDOWN_MS = 60_000;
 
@@ -641,7 +598,6 @@ function makeBreaker() {
   };
 }
 const _ocpBreaker = makeBreaker();
-const _ocpFallbackBreaker = makeBreaker();
 
 function resolveModel(args: ChatArgs): { model: string; tier?: ModelTier } {
   if (args.model) return { model: args.model, tier: args.tier };
@@ -770,9 +726,6 @@ async function callOpenAIShape(
 const callOcp = (s: string, m: ChatMessage[], model: string, mt: number, t?: number) =>
   callOpenAIShape(getOpenAI(), s, m, model, mt, t);
 
-const callOcpFallback = (s: string, m: ChatMessage[], model: string, mt: number, t?: number) =>
-  callOpenAIShape(getOpenAIFallback(), s, m, model, mt, t);
-
 /**
  * Per-model settings for a plain text call. Thinking tokens count against
  * max_tokens, so a model that thinks by default needs thinking off or room.
@@ -822,11 +775,10 @@ async function callAnthropic(
  *
  * Routing chain when primary === "ocp" (Win-PC reachable):
  *   1. OCP (Win-PC, $0)               — skip if breaker open
- *   2. ocp-fallback (hosted, paid)    — skip if not configured or breaker open
- *   3. Anthropic direct SDK           — skip if ANTHROPIC_API_KEY unset
+ *   2. Anthropic SDK                  — skip if neither AI_GATEWAY_TOKEN nor ANTHROPIC_API_KEY is set
  *
  * Each step's transient failure is logged + advances to the next. When primary
- * is "anthropic" (forced or no OCP_BASE_URL), only step 3 runs; the OCP chain
+ * is "anthropic" (forced or no OCP_BASE_URL), only step 2 runs; the OCP chain
  * is opt-in and Anthropic-primary callers don't pay the latency of probing it.
  */
 async function runChat(args: ChatArgs): Promise<ChatResult> {
@@ -847,7 +799,6 @@ async function runChatLegs(args: ChatArgs): Promise<ChatResult> {
   const ocpModel = route.ocpModel;
   const paidModel = route.anthropicModel;
   const anthropicAvailable = anthropicConfigured() && Boolean(paidModel);
-  const fallbackAvailable = ocpFallbackConfigured() && Boolean(paidModel);
   const ctx = { tier, task, routeTier };
 
   // ── Leg 1: OCP (Win-PC) ────────────────────────────────────────────────
@@ -862,29 +813,12 @@ async function runChatLegs(args: ChatArgs): Promise<ChatResult> {
       _ocpBreaker.note(false);
       const err = redactErr(e);
       logCall({ provider: "ocp", model: ocpModel, ...ctx, latencyMs: Date.now() - t, ok: false, err });
-      if (!fallbackAvailable && !anthropicAvailable && !workersAiRunner()) throw e;
-      // fall through
-    }
-  }
-
-  // ── Leg 2: ocp-fallback (hosted) ───────────────────────────────────────
-  if (primary === "ocp" && paidModel && fallbackAvailable && !_ocpFallbackBreaker.open()) {
-    const t = Date.now();
-    try {
-      const out = await callOcpFallback(args.system, args.messages, paidModel, maxTokens, args.temperature);
-      _ocpFallbackBreaker.note(true);
-      logCall({ provider: "ocp-fallback", model: paidModel, ...ctx, usage: out.usage, latencyMs: Date.now() - t, ok: true, failedOver: true });
-      return { ...out, provider: "ocp-fallback" };
-    } catch (e) {
-      _ocpFallbackBreaker.note(false);
-      const err = redactErr(e);
-      logCall({ provider: "ocp-fallback", model: paidModel, ...ctx, latencyMs: Date.now() - t, ok: false, failedOver: true, err });
       if (!anthropicAvailable && !workersAiRunner()) throw e;
       // fall through
     }
   }
 
-  // ── Leg 3: Anthropic direct SDK ────────────────────────────────────────
+  // ── Leg 2: Anthropic SDK ───────────────────────────────────────────────
   const fellOver = primary === "ocp" && Boolean(ocpModel);
   let lastErr: unknown = new Error(
     route.budget === "held"
@@ -915,7 +849,7 @@ async function runChatLegs(args: ChatArgs): Promise<ChatResult> {
     }
   }
 
-  // ── Leg 4: Workers AI backstop (calling Worker's own AI binding) ───────
+  // ── Leg 3: Workers AI backstop (calling Worker's own AI binding) ───────
   if (!workersAiRunner()) throw lastErr;
   const t4 = Date.now();
   try {
@@ -1028,7 +962,7 @@ export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promis
 // reaches the caller; once text is on screen an error is thrown instead.
 // `chatTools()` buffers each leg, so it can fail over at any point.
 //
-// Legs: OCP, ocp-fallback (both OpenAI shape, sent as is), Anthropic (tools,
+// Legs: OCP (OpenAI shape, sent as is), Anthropic (tools,
 // tool calls and tool results translated to Anthropic blocks; prompt-cache
 // breakpoints on the system prompt, the last tool and the last message), and
 // Workers AI only for text-only requests (no tools), since the runner carries
@@ -1407,9 +1341,6 @@ function streamLegs(args: ToolChatArgs, model: string): StreamLeg[] {
   if (primary === "ocp") {
     if (!_ocpBreaker.open()) {
       legs.push({ provider: "ocp", model, failedOver: false, breaker: _ocpBreaker, run: () => openAIShapeLeg(getOpenAI(), args, model) });
-    }
-    if (ocpFallbackConfigured() && !_ocpFallbackBreaker.open()) {
-      legs.push({ provider: "ocp-fallback", model, failedOver: true, breaker: _ocpFallbackBreaker, run: () => openAIShapeLeg(getOpenAIFallback(), args, model) });
     }
   }
   if (anthropicConfigured()) {
