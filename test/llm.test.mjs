@@ -1,5 +1,5 @@
 // Black-box tests for dist/llm.js. A local HTTP server stands in for the
-// OCP proxy, the ocp-fallback proxy and the Anthropic API, so the real SDKs
+// OCP proxy and the Anthropic API, so the real SDKs
 // run end to end with no network access and no real keys.
 //
 // Each test imports a fresh module instance (query-string cache bust) so the
@@ -69,8 +69,6 @@ async function load() {
 function chainEnv() {
   process.env.OCP_BASE_URL = `${base}/ocp`;
   process.env.OCP_API_KEY = "test-ocp-key-0123456789";
-  process.env.OCP_FALLBACK_BASE_URL = `${base}/fb`;
-  process.env.OCP_FALLBACK_API_KEY = "test-fb-key-0123456789";
   process.env.ANTHROPIC_BASE_URL = `${base}/anth`;
   process.env.ANTHROPIC_API_KEY = "test-anth-key-0123456789";
   process.env.LLM_OCP_MAX_RETRIES = "0";
@@ -147,22 +145,23 @@ test("OCP sends CF Access headers and a non-OpenAI User-Agent", async () => {
   assert.doesNotMatch(seen["user-agent"], /^OpenAI/);
 });
 
-test("OCP failure fails over to ocp-fallback", async () => {
+test("retired OCP_FALLBACK_* settings are ignored: OCP failure goes to Anthropic", async () => {
   chainEnv();
+  process.env.OCP_FALLBACK_BASE_URL = `${base}/fb`;
+  process.env.OCP_FALLBACK_API_KEY = "test-fb-key-0123456789";
   handlers.ocp = fail(500);
   handlers.fb = oaiOk("from-fb");
+  handlers.anth = anthOk("from-anth");
   const L = await load();
   const { result, lines } = await captureLogs(() => L.chatDetailed(ARGS));
-  assert.equal(result.provider, "ocp-fallback");
-  assert.equal(result.text, "from-fb");
-  assert.deepEqual(lines.map((l) => [l.provider, l.ok]), [["ocp", false], ["ocp-fallback", true]]);
-  assert.equal(lines[1].failedOver, true);
+  assert.equal(result.provider, "anthropic");
+  assert.equal(hits.fb, 0);
+  assert.deepEqual(lines.map((l) => [l.provider, l.ok]), [["ocp", false], ["anthropic", true]]);
 });
 
-test("OCP and fallback failing land on Anthropic", async () => {
+test("OCP failing lands on Anthropic", async () => {
   chainEnv();
   handlers.ocp = fail(502);
-  handlers.fb = fail(503);
   handlers.anth = anthOk("from-anth");
   const L = await load();
   const { result, lines } = await captureLogs(() => L.chatDetailed(ARGS));
@@ -197,24 +196,24 @@ test("LLM_PROVIDER=anthropic skips the OCP chain", async () => {
 test("breaker opens after 3 OCP failures and skips OCP", async () => {
   chainEnv();
   handlers.ocp = fail(500);
-  handlers.fb = oaiOk("fb");
+  handlers.anth = anthOk("anth");
   const L = await load();
   for (let i = 0; i < 3; i++) await captureLogs(() => L.chat(ARGS));
   assert.equal(hits.ocp, 3);
   await captureLogs(() => L.chat(ARGS));
   assert.equal(hits.ocp, 3, "4th call must not touch OCP while the breaker is open");
-  assert.equal(hits.fb, 4);
+  assert.equal(hits.anth, 4);
 });
 
 test("a hung OCP times out and fails over promptly", async () => {
   chainEnv();
   process.env.LLM_OCP_TIMEOUT_MS = "300";
   handlers.ocp = hang();
-  handlers.fb = oaiOk("fb-after-timeout");
+  handlers.anth = anthOk("anth-after-timeout");
   const L = await load();
   const t = Date.now();
   const { result } = await captureLogs(() => L.chatDetailed(ARGS));
-  assert.equal(result.provider, "ocp-fallback");
+  assert.equal(result.provider, "anthropic");
   assert.ok(Date.now() - t < 5000, `took ${Date.now() - t}ms`);
 });
 
@@ -254,16 +253,15 @@ test("llm.call err never contains secrets and is length-capped", async () => {
     `key ${process.env.OCP_API_KEY} cf ${process.env.OCP_CF_ACCESS_CLIENT_SECRET} ` +
     `tok sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA Bearer abcdefghijklmnop123456 ` + "x".repeat(2000);
   handlers.ocp = fail(500, leak);
-  handlers.fb = fail(500, `fb ${process.env.OCP_FALLBACK_API_KEY}`);
   handlers.anth = fail(400, `anth ${process.env.ANTHROPIC_API_KEY}`);
   const L = await load();
   const { error, lines } = await captureLogs(() => L.chat(ARGS));
   assert.ok(error);
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 2);
   for (const l of lines) {
     const s = JSON.stringify(l);
     for (const secret of [
-      process.env.OCP_API_KEY, process.env.OCP_FALLBACK_API_KEY, process.env.ANTHROPIC_API_KEY,
+      process.env.OCP_API_KEY, process.env.ANTHROPIC_API_KEY,
       process.env.OCP_CF_ACCESS_CLIENT_SECRET, "sk-ant-api03-AAAA", "abcdefghijklmnop123456",
     ]) {
       assert.ok(!s.includes(secret), `log leaked ${secret}: ${s}`);
@@ -303,44 +301,17 @@ async function deadPort() {
   return port;
 }
 
-test("unreachable ocp-fallback fails fast and lands on Anthropic", async () => {
-  chainEnv();
-  // Default retry settings: the dead host must still fail in well under 5 s.
-  delete process.env.LLM_OCP_MAX_RETRIES;
-  process.env.OCP_FALLBACK_BASE_URL = `http://127.0.0.1:${await deadPort()}/v1`;
-  handlers.ocp = fail(400, "ocp rejects");
-  handlers.anth = anthOk("anth-after-dead-fallback");
-  const L = await load();
-  const t = Date.now();
-  const { result, lines } = await captureLogs(() => L.chatDetailed(ARGS));
-  assert.ok(Date.now() - t < 5000, `took ${Date.now() - t}ms`);
-  assert.equal(result.provider, "anthropic");
-  const fb = lines.find((l) => l.provider === "ocp-fallback");
-  assert.equal(fb.ok, false);
-  assert.match(fb.err, /ECONNREFUSED/);
-});
-
-test("OCP and fallback both down with no Anthropic key: throws, both legs logged", async () => {
+test("OCP down with no Anthropic key: throws, OCP leg logged", async () => {
   chainEnv();
   delete process.env.ANTHROPIC_API_KEY;
   process.env.OCP_BASE_URL = `http://127.0.0.1:${await deadPort()}/v1`;
-  process.env.OCP_FALLBACK_BASE_URL = `http://127.0.0.1:${await deadPort()}/v1`;
   const L = await load();
+  const t = Date.now();
   const { error, lines } = await captureLogs(() => L.chat(ARGS));
   assert.ok(error, "must throw, not hang or return empty text");
-  assert.deepEqual(lines.map((l) => [l.provider, l.ok]), [["ocp", false], ["ocp-fallback", false]]);
-});
-
-test("dead ocp-fallback trips its own breaker and is skipped", async () => {
-  chainEnv();
-  process.env.OCP_FALLBACK_BASE_URL = `http://127.0.0.1:${await deadPort()}/v1`;
-  process.env.LLM_OCP_FALLBACK_MAX_RETRIES = "0";
-  handlers.ocp = fail(500);
-  handlers.anth = anthOk("anth");
-  const L = await load();
-  for (let i = 0; i < 3; i++) await captureLogs(() => L.chat(ARGS));
-  const { lines } = await captureLogs(() => L.chat(ARGS));
-  assert.deepEqual(lines.map((l) => l.provider), ["anthropic"], "OCP and fallback breakers both open");
+  assert.ok(Date.now() - t < 5000, `took ${Date.now() - t}ms`);
+  assert.deepEqual(lines.map((l) => [l.provider, l.ok]), [["ocp", false]]);
+  assert.match(lines[0].err, /ECONNREFUSED/);
 });
 
 test("exported API surface is unchanged", async () => {

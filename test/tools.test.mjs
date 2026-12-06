@@ -1,6 +1,6 @@
 // Black-box tests for the 0.8.0 tools + streaming API (chatStream, chatTools)
-// against a local mock of the OCP, ocp-fallback and Anthropic legs. Fake keys
-// only; no network.
+// against a local mock of the OCP and Anthropic legs, plus the retired
+// fallback route to prove it is never called. Fake keys only; no network.
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -228,15 +228,16 @@ test("OCP down: chatStream fails over to Anthropic with translated tools and mes
   assert.equal(lines[1].failedOver, true);
 });
 
-test("ocp-fallback answers before Anthropic when configured", async () => {
+test("retired OCP_FALLBACK_* settings are ignored by chatTools", async () => {
   chainEnv({ fallback: true });
   handlers.ocp = fail(502);
   handlers.fb = oaiStream({ text: "from-fb" });
+  handlers.anth = anthStream({ text: "from-anth" });
   const L = await load();
   const r = await L.chatTools(ARGS);
-  assert.equal(r.provider, "ocp-fallback");
-  assert.equal(r.text, "from-fb");
-  assert.equal(hits.anth, 0);
+  assert.equal(r.provider, "anthropic");
+  assert.equal(r.text, "from-anth");
+  assert.equal(hits.fb, 0);
 });
 
 test("OCP breaker opens after 3 failures and skips OCP for tool calls", async () => {

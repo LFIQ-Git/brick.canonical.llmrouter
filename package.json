@@ -1,7 +1,7 @@
 {
   "name": "@lfiq/canonical-llm",
-  "version": "0.10.0",
-  "description": "Canonical LLM router for the BRICK app family — OCP→ocp-fallback→Anthropic provider chain with tier-based model selection and per-leg circuit breakers. Imported by every BRICK app's `lib/llm.ts`.",
+  "version": "0.11.0",
+  "description": "Canonical LLM router for the BRICK app family — OCP→Anthropic→Workers AI provider chain with tier-based model selection and per-leg circuit breakers. Imported by every BRICK app's `lib/llm.ts`.",
   "type": "module",
   "main": "./dist/llm.js",
   "types": "./dist/llm.d.ts",

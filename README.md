@@ -35,7 +35,7 @@ together** → push → bump the SHA pin in each consumer. CI runs
   and a final `done`; `chatTools()` returns the whole turn
   (`{ text, toolCalls, finishReason, usage, provider, model }`). The caller
   runs the tools and appends `{ role: "tool", toolCallId, content }`
-  messages. Same chain and breakers: OCP and ocp-fallback get the request in
+  messages. Same chain and breakers: OCP gets the request in
   OpenAI shape; the Anthropic leg gets tools, tool calls and tool results
   translated to Anthropic blocks, with cache breakpoints on the system parts,
   the last tool and the last message; Workers AI answers only text-only
@@ -46,14 +46,15 @@ together** → push → bump the SHA pin in each consumer. CI runs
   without failover. `toolsFromAnthropic()` converts `input_schema` tools.
   TypeScript only; `brick_llm.py` has no tools API.
 - Provider chain with per-leg circuit breakers and automatic failover:
-  **OCP (Win-PC, subscription, $0/call) → ocp-fallback (hosted, paid) →
-  Anthropic direct SDK**. Forcing `LLM_PROVIDER=anthropic` runs leg 3 only.
+  **OCP (Win-PC, subscription, $0/call) → Anthropic SDK → Workers AI**.
+  Forcing `LLM_PROVIDER=anthropic` skips OCP. The hosted ocp-fallback leg
+  was removed in 0.11.0; `OCP_FALLBACK_*` settings are ignored.
 - **Prompt caching** — the Anthropic leg marks the system block
   `cache_control: ephemeral`; repeated system prefixes over the model's
   cacheable minimum bill at ~10% of input price.
 - **Model tiers** — `fast` / `balanced` / `deep` via `MODEL_TIERS`; callers
   pass `tier` instead of pinning a model ID.
-- **Bounded failover** — since v0.5.0 the OCP and ocp-fallback clients time
+- **Bounded failover** — since v0.5.0 the OCP client times
   out after 180 s with 1 SDK retry (SDK default was 10 min with 2 retries,
   so a hung Win-PC could stall a call ~30 min before failover). SDK
   connection errors and timeouts count as transient for `chatWithRetry()`.
@@ -107,8 +108,7 @@ Layer-0 shim, except files carrying a `Layer-1 exception:` marker comment.
 
 `brick_llm.py` (in this repo) is the Python port of `llm.ts` for the family's
 Python work — same providers, tiers, retry policy, circuit breaker, cache
-counters, and `llm.call` log shape. It currently lacks the ocp-fallback leg
-(OCP → Anthropic only). Since v0.5.0 it sends the same User-Agent and
+counters, and `llm.call` log shape (OCP → Anthropic). Since v0.5.0 it sends the same User-Agent and
 Cloudflare Access headers to OCP as `llm.ts`, and has the same timeouts and
 log redaction. Tests: `python3 test_brick_llm.py` — pure functions, no
 network, no SDKs needed.
@@ -116,7 +116,7 @@ network, no SDKs needed.
 ## Tests
 
 `npm test` runs `test/llm.test.mjs` and `test/tools.test.mjs` against the compiled `dist/llm.js` with
-a local mock server standing in for OCP, ocp-fallback and Anthropic: the
+a local mock server standing in for OCP and Anthropic: the
 failover order, breaker, timeouts, retry classification, log redaction and
 the exported API. Build first (`npm run build`). CI runs it on every PR. When `llm.ts` changes, change `brick_llm.py` with
 it.
@@ -133,26 +133,20 @@ source of truth**; re-sync the mirror after each release.
 `AI_CONTROL_URL`, `AI_CONTROL_SECRET`, `LLM_APP_NAME` — route table + run log (0.9.0);
 `OCP_BASE_URL`, `OCP_API_KEY` — Win-PC OCP proxy;
 `OCP_CF_ACCESS_CLIENT_ID` / `OCP_CF_ACCESS_CLIENT_SECRET` — Cloudflare Access
-service token sent to the OCP gateway. `OCP_FALLBACK_BASE_URL`,
-`OCP_FALLBACK_API_KEY` — hosted fallback leg. `ANTHROPIC_API_KEY` — direct
+service token sent to the OCP gateway. `ANTHROPIC_API_KEY` — direct
 leg. `LLM_PROVIDER=anthropic` forces the direct leg. `LLM_MODEL_FAST` /
 `LLM_MODEL_BALANCED` / `LLM_MODEL_DEEP` override tier model IDs (defaults
 `claude-haiku-4-5` / `claude-sonnet-5-5` / `claude-sonnet-5-5`);
 `EXTRACTION_MODEL` overrides the default model (default: the balanced tier). `LLM_APP_NAME` /
 `LLM_USER_AGENT` tag outbound requests. `LLM_OCP_TIMEOUT_MS` (default
-180000) and `LLM_OCP_MAX_RETRIES` (default 1) bound both OCP-shaped legs;
-`LLM_OCP_FALLBACK_TIMEOUT_MS` / `LLM_OCP_FALLBACK_MAX_RETRIES` override
-the fallback leg alone; `LLM_ANTHROPIC_TIMEOUT_MS` /
+180000) and `LLM_OCP_MAX_RETRIES` (default 1) bound the OCP leg;
+`LLM_ANTHROPIC_TIMEOUT_MS` /
 `LLM_ANTHROPIC_MAX_RETRIES` override the Anthropic SDK defaults only when
 set.
 
-**ocp-fallback status (2026-10-03):** `ocp-fallback.lfiq.app` has no DNS
-record and no Vercel project, so the second leg is currently dead. The
-router tolerates this: an unreachable host fails in under a second
-(tested), its own breaker then skips it for 60 s, and calls land on
-Anthropic when `ANTHROPIC_API_KEY` is set. If both OCP and the fallback are
-down and no Anthropic key is configured, the call throws after logging both
-failures; it does not hang. The `llm.call` `err` names the network cause
-(e.g. `Connection error. (ENOTFOUND)`).
+**ocp-fallback removed (0.11.0, 2026-12-06):** the hosted ocp-fallback
+Worker was deleted and the leg is gone from the router. `OCP_FALLBACK_BASE_URL`,
+`OCP_FALLBACK_API_KEY`, `LLM_OCP_FALLBACK_TIMEOUT_MS` and
+`LLM_OCP_FALLBACK_MAX_RETRIES` are no longer read; unset them where they remain.
 
 Architecture + rollout tracker: `02-brick.intel/docs/llm-architecture.md`.

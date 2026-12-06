@@ -1,4 +1,4 @@
-export type Provider = "ocp" | "ocp-fallback" | "anthropic" | "workers-ai";
+export type Provider = "ocp" | "anthropic" | "workers-ai";
 /** "standard" is the AI Model Usage Plan's name for "balanced"; both resolve the same way. */
 export type ModelTier = "fast" | "balanced" | "standard" | "deep";
 /** Tier → model ID. One place to bump models family-wide. Keep IDs inside
